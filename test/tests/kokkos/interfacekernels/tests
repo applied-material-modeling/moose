@@ -10,6 +10,39 @@
     capabilities = kokkos
     compute_devices = 'cpu cuda xpu'
   []
+  [interface_block_jacobian]
+    requirement = 'The Kokkos system shall assemble the diagonal and off-diagonal interface Jacobian blocks consistently with the residual'
+    design = 'syntax/Kokkos/index.md'
+    [hex8]
+      type = PetscJacobianTester
+      input = hex8_interface.i
+      cli_args = 'Outputs/csv=false'
+      ratio_tol = 1e-7
+      difference_tol = 1e-7
+      detail = 'on a hexahedral mesh with separate variables on the two subdomains, and'
+      capabilities = kokkos
+      compute_devices = 'cpu cuda xpu'
+    []
+    [tet4]
+      type = PetscJacobianTester
+      input = 'hex8_interface.i tet4_interface.i'
+      cli_args = 'Outputs/csv=false'
+      ratio_tol = 1e-7
+      difference_tol = 1e-7
+      detail = 'on an unstructured tetrahedral mesh where the two sides share degrees of freedom.'
+      capabilities = kokkos
+      compute_devices = 'cpu cuda xpu'
+    []
+  []
+  [hex8_interface_solution]
+    type = CSVDiff
+    input = hex8_interface.i
+    csvdiff = hex8_interface_out.csv
+    requirement = 'The Kokkos system shall reproduce the reference solution for the coupled hexahedral interface diffusion problem.'
+    design = 'syntax/Kokkos/index.md'
+    capabilities = kokkos
+    compute_devices = 'cpu cuda xpu'
+  []
   [interface_material_jacobian]
     type = PetscJacobianTester
     input = interface_material.i

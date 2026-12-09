@@ -77,8 +77,18 @@ public:
                                                 AssemblyDatum & elem_datum,
                                                 AssemblyDatum & neighbor_datum) const;
 
+  /// Per-column Jacobian data shared across all interface QPs of a face.
+  struct JacobianColumnData
+  {
+    Moose::Kokkos::Real3 avg_grad_phi{0};
+    unsigned int component = libMesh::invalid_uint;
+    Real average_contraction = 0;
+    unsigned int recovery_rule = 0;
+    Moose::Kokkos::SCZM::RecoveryAccessor::Moments moments{};
+  };
+
   template <typename Derived>
-  KOKKOS_FUNCTION Moose::Kokkos::Real3 prepareJacobianColumn(
+  KOKKOS_FUNCTION JacobianColumnData prepareJacobianColumn(
       Moose::DGJacobianType type, unsigned int j, AssemblyDatum & volume_column_datum) const;
 
   template <typename Derived>
@@ -89,7 +99,7 @@ public:
                                                    AssemblyDatum & elem_datum,
                                                    AssemblyDatum & neighbor_datum,
                                                    AssemblyDatum & volume_column_datum,
-                                                   const Moose::Kokkos::Real3 & avg_grad_phi) const;
+                                                   const JacobianColumnData & column_data) const;
 
   template <typename Derived>
   KOKKOS_FUNCTION Real
@@ -100,7 +110,7 @@ public:
                               unsigned int neighbor_qp,
                               AssemblyDatum & elem_datum,
                               AssemblyDatum & neighbor_datum,
-                              const Moose::Kokkos::Real3 & avg_grad_phi,
+                              const JacobianColumnData & column_data,
                               const JacobianQpData & recovered_derivatives) const;
 
   template <typename Derived>
@@ -113,28 +123,19 @@ public:
                                      unsigned int neighbor_qp,
                                      AssemblyDatum & elem_datum,
                                      AssemblyDatum & neighbor_datum,
-                                     const Moose::Kokkos::Real3 & avg_grad_phi,
+                                     const JacobianColumnData & column_data,
                                      const JacobianQpData & recovered_derivatives) const;
 
 protected:
   void prepareStabilization(bool need_tangents);
 
-  KOKKOS_FUNCTION dof_id_type recoveryOffset(AssemblyDatum & elem_datum,
-                                             unsigned int qp,
-                                             bool on_element,
-                                             bool at_surrogate = false) const
-  {
-    return _recovery_offsets[4 * (_face_qp_offsets(elem_datum.side(), elem_datum.elemID()) + qp) +
-                             2 * at_surrogate + (on_element ? 0 : 1)];
-  }
-
-  KOKKOS_FUNCTION Real recoveredStress(unsigned int row,
-                                       unsigned int column,
-                                       unsigned int qp,
-                                       bool on_element,
-                                       AssemblyDatum & elem_datum,
-                                       AssemblyDatum & volume_datum,
-                                       bool at_surrogate = false) const;
+  /// Row of the recovered stress, reading each volume QP stress and weight once
+  KOKKOS_FUNCTION Moose::Kokkos::Real3 recoveredStressRow(unsigned int row,
+                                                          unsigned int qp,
+                                                          bool on_element,
+                                                          AssemblyDatum & elem_datum,
+                                                          AssemblyDatum & volume_datum,
+                                                          bool at_surrogate = false) const;
 
   /// Jacobian of this component's residual with respect to displacement component component_j
   KOKKOS_FUNCTION Real computeJacobianComponent(Moose::DGJacobianType type,
@@ -203,13 +204,12 @@ protected:
                                         const Moose::Kokkos::Real3 & avg_grad_phi) const;
 
   /** Complete derivative of recovered volume PK1, matching the bulk TL kernel's F-bar chain. */
-  KOKKOS_FUNCTION Real volumeStressDerivative(unsigned int stress_row,
-                                              unsigned int component_j,
-                                              unsigned int volume_qp,
-                                              AssemblyDatum & volume_datum,
-                                              const Moose::Kokkos::Real3 & direction,
-                                              const Moose::Kokkos::Real3 & grad_phi,
-                                              const Moose::Kokkos::Real3 & avg_grad_phi) const;
+  KOKKOS_FUNCTION Moose::Kokkos::Real33
+  volumeStressDerivative(unsigned int component,
+                         unsigned int qp,
+                         AssemblyDatum & volume,
+                         const Moose::Kokkos::Real3 & grad_phi,
+                         Real average_contraction) const;
 
   /**
    * Contribution of the F-bar deformation gradient B to the trial-side derivative
@@ -257,9 +257,8 @@ protected:
   Moose::Kokkos::Array<Moose::Kokkos::Real33> _robin_W;
   Moose::Kokkos::Array2D<Real> _robin_weighted_dF;
   Moose::Kokkos::Array<unsigned int> _disp_vars;
-  /// Offset for each oriented face, interface QP, target point, and side into the recovery weights
-  Moose::Kokkos::Array<dof_id_type> _recovery_offsets;
-  Moose::Kokkos::Array<Real> _recovery_weights;
+  /// Element-linear weights and reference-space moments
+  Moose::Kokkos::SCZM::RecoveryAccessor _recovery_accessor;
   bool _recovery_initialized = false;
   const Moose::Kokkos::MaterialProperty<Real, 1> _displacement_jump_global;
   const Moose::Kokkos::MaterialProperty<Real, 2> _czm_total_rotation;
@@ -365,27 +364,33 @@ KokkosSCZMInterfaceKernelTotalLagrangian::computeQpResidualWithVolume(
   const auto normal_tangent = normalTangent(elem_datum, qp);
   const bool on_element = type == Moose::Element;
   auto & volume_datum = on_element ? elem_volume_datum : neighbor_volume_datum;
+  const auto recovered =
+      recoveredStressRow(_component, qp, on_element, elem_datum, volume_datum, true);
   Real directional = 0.0;
   for (unsigned int J = 0; J < _ndisp; ++J)
-    directional += recoveredStress(_component, J, qp, on_element, elem_datum, volume_datum, true) *
-                   normal_tangent(J);
+    directional += recovered(J) * normal_tangent(J);
   return type == Moose::Element ? residual - test * directional : residual + test * directional;
 }
 
-KOKKOS_FUNCTION inline Real
-KokkosSCZMInterfaceKernelTotalLagrangian::recoveredStress(const unsigned int row,
-                                                          const unsigned int column,
-                                                          const unsigned int qp,
-                                                          const bool on_element,
-                                                          AssemblyDatum & elem_datum,
-                                                          AssemblyDatum & volume_datum,
-                                                          const bool at_surrogate) const
+KOKKOS_FUNCTION inline Moose::Kokkos::Real3
+KokkosSCZMInterfaceKernelTotalLagrangian::recoveredStressRow(const unsigned int row,
+                                                             const unsigned int qp,
+                                                             const bool on_element,
+                                                             AssemblyDatum & elem_datum,
+                                                             AssemblyDatum & volume_datum,
+                                                             const bool at_surrogate) const
 {
-  const auto offset = recoveryOffset(elem_datum, qp, on_element, at_surrogate);
-  Real recovered = 0.0;
+  const auto face_qp_index = _face_qp_offsets(elem_datum.side(), elem_datum.elemID()) + qp;
+  Moose::Kokkos::Real3 recovered{0};
+  const auto rule = _recovery_accessor.ruleForElement(volume_datum.elemID());
   for (unsigned int volume_qp = 0; volume_qp < volume_datum.n_qps(); ++volume_qp)
-    recovered += _recovery_weights[offset + volume_qp] *
-                 _volume_stress(volume_datum, volume_qp)(row, column);
+  {
+    const Real weight =
+        _recovery_accessor.weight(face_qp_index, on_element, at_surrogate, volume_qp, rule);
+    const auto stress = _volume_stress(volume_datum, volume_qp);
+    for (unsigned int J = 0; J < _ndisp; ++J)
+      recovered(J) += weight * stress(row, J);
+  }
   return recovered;
 }
 
@@ -412,40 +417,70 @@ KokkosSCZMInterfaceKernelTotalLagrangian::computeQpJacobian(const Moose::DGJacob
 }
 
 template <typename Derived>
-KOKKOS_FUNCTION Moose::Kokkos::Real3
+KOKKOS_FUNCTION KokkosSCZMInterfaceKernelTotalLagrangian::JacobianColumnData
 KokkosSCZMInterfaceKernelTotalLagrangian::prepareJacobianColumn(
     const Moose::DGJacobianType type,
     const unsigned int j,
     AssemblyDatum & volume_column_datum) const
 {
+  JacobianColumnData data;
+
+  unsigned int component_j = _ndisp;
+  for (unsigned int component = 0; component < _ndisp; ++component)
+    if (_disp_vars[component] == volume_column_datum.jvar())
+      component_j = component;
+  if (component_j == _ndisp)
+    return data;
+  data.component = component_j;
+
   // The directional correction differentiates only the same-side stress, while the stabilization
   // also differentiates the counterpart stress in the cross blocks
   const bool cross_block = type == Moose::ElementNeighbor || type == Moose::NeighborElement;
-  if (!_volumetric_locking_correction ||
-      !(_stabilization_settings.enabled || (_shifted && _directional_correction && !cross_block)))
-    return Moose::Kokkos::Real3(0);
-
-  bool is_displacement = false;
-  for (unsigned int component = 0; component < _ndisp; ++component)
-    is_displacement = is_displacement || _disp_vars[component] == volume_column_datum.jvar();
-  if (!is_displacement)
-    return Moose::Kokkos::Real3(0);
-
-  Moose::Kokkos::Real3 avg_grad_phi(0);
-  Real volume = 0.0;
-  for (unsigned int volume_qp = 0; volume_qp < volume_column_datum.n_qps(); ++volume_qp)
+  const bool trial_on_element = type == Moose::ElementElement || type == Moose::NeighborElement;
+  if (_volumetric_locking_correction &&
+      (_stabilization_settings.enabled || (_shifted && _directional_correction && !cross_block)))
   {
-    const Real weight = volume_column_datum.JxW(volume_qp);
-    volume += weight;
-    avg_grad_phi += weight * (type == Moose::ElementNeighbor || type == Moose::NeighborNeighbor
-                                  ? _grad_phi_neighbor(volume_column_datum, j, volume_qp)
-                                  : _grad_phi(volume_column_datum, j, volume_qp));
+    Moose::Kokkos::Real3 avg_grad_phi(0);
+    Real volume = 0.0;
+    for (unsigned int volume_qp = 0; volume_qp < volume_column_datum.n_qps(); ++volume_qp)
+    {
+      const Real weight = volume_column_datum.JxW(volume_qp);
+      volume += weight;
+      avg_grad_phi +=
+          weight * (trial_on_element ? _grad_phi(volume_column_datum, j, volume_qp)
+                                     : _grad_phi_neighbor(volume_column_datum, j, volume_qp));
+    }
+
+    const Real inverse_volume = 1.0 / volume;
+    for (unsigned int component = 0; component < 3; ++component)
+      avg_grad_phi(component) *= inverse_volume;
+    data.avg_grad_phi = avg_grad_phi;
   }
 
-  const Real inverse_volume = 1.0 / volume;
-  for (unsigned int component = 0; component < 3; ++component)
-    avg_grad_phi(component) *= inverse_volume;
-  return avg_grad_phi;
+  if (_element_linear_recovery && _volumetric_locking_correction)
+  {
+    const auto F_avg_invT = _volume_F_avg_invT(volume_column_datum, 0);
+    for (unsigned int L = 0; L < _ndisp; ++L)
+      data.average_contraction += F_avg_invT(component_j, L) * data.avg_grad_phi(L);
+  }
+
+  if (_element_linear_recovery)
+    data.recovery_rule = _recovery_accessor.ruleForElement(volume_column_datum.elemID());
+  if (data.recovery_rule)
+    for (unsigned int volume_qp = 0; volume_qp < _recovery_accessor.numQps(); ++volume_qp)
+    {
+      const auto grad_phi = trial_on_element
+                                ? _grad_phi(volume_column_datum, j, volume_qp)
+                                : _grad_phi_neighbor(volume_column_datum, j, volume_qp);
+      const auto derivative = volumeStressDerivative(
+          component_j, volume_qp, volume_column_datum, grad_phi, data.average_contraction);
+      const auto sample = _recovery_accessor.referencePoint(data.recovery_rule, volume_qp);
+      for (unsigned int row = 0; row < _ndisp; ++row)
+        for (unsigned int J = 0; J < _ndisp; ++J)
+          _recovery_accessor.accumulate(data.moments, sample, row, J, derivative(row, J));
+    }
+
+  return data;
 }
 
 template <typename Derived>
@@ -458,36 +493,45 @@ KokkosSCZMInterfaceKernelTotalLagrangian::prepareJacobianQp(
     AssemblyDatum & elem_datum,
     AssemblyDatum &,
     AssemblyDatum & volume_column_datum,
-    const Moose::Kokkos::Real3 & avg_grad_phi) const
+    const JacobianColumnData & column_data) const
 {
   JacobianQpData derivatives{Moose::Kokkos::Real33(0), Moose::Kokkos::Real33(0)};
-  if (!_element_linear_recovery)
+  if (!_element_linear_recovery || column_data.component == libMesh::invalid_uint)
     return derivatives;
 
   const bool trial_on_element = type == Moose::ElementElement || type == Moose::NeighborElement;
-  unsigned int component_j = _ndisp;
-  for (unsigned int component = 0; component < _ndisp; ++component)
-    if (_disp_vars[component] == volume_column_datum.jvar())
-      component_j = component;
-  if (component_j == _ndisp)
+  const auto face_qp_index = _face_qp_offsets(elem_datum.side(), elem_datum.elemID()) + qp;
+  if (column_data.recovery_rule)
+  {
+    for (unsigned int row = 0; row < _ndisp; ++row)
+      for (unsigned int J = 0; J < _ndisp; ++J)
+      {
+        derivatives.primary(row, J) = _recovery_accessor.evaluate(
+            column_data.moments, face_qp_index, trial_on_element, false, row, J);
+        derivatives.secondary(row, J) = _recovery_accessor.evaluate(
+            column_data.moments, face_qp_index, trial_on_element, true, row, J);
+      }
     return derivatives;
+  }
 
-  const auto true_offset = recoveryOffset(elem_datum, qp, trial_on_element);
-  const auto surrogate_offset = recoveryOffset(elem_datum, qp, trial_on_element, true);
   for (unsigned int volume_qp = 0; volume_qp < volume_column_datum.n_qps(); ++volume_qp)
   {
     const auto grad_phi = trial_on_element ? _grad_phi(volume_column_datum, j, volume_qp)
                                            : _grad_phi_neighbor(volume_column_datum, j, volume_qp);
+    const Real true_weight =
+        _recovery_accessor.weight(face_qp_index, trial_on_element, false, volume_qp, 0);
+    const Real surrogate_weight =
+        _recovery_accessor.weight(face_qp_index, trial_on_element, true, volume_qp, 0);
+    const auto derivative = volumeStressDerivative(column_data.component,
+                                                   volume_qp,
+                                                   volume_column_datum,
+                                                   grad_phi,
+                                                   column_data.average_contraction);
     for (unsigned int row = 0; row < _ndisp; ++row)
       for (unsigned int J = 0; J < _ndisp; ++J)
       {
-        Moose::Kokkos::Real3 direction(0);
-        direction(J) = 1.0;
-        const auto derivative = volumeStressDerivative(
-            row, component_j, volume_qp, volume_column_datum, direction, grad_phi, avg_grad_phi);
-        derivatives.primary(row, J) += _recovery_weights[true_offset + volume_qp] * derivative;
-        derivatives.secondary(row, J) +=
-            _recovery_weights[surrogate_offset + volume_qp] * derivative;
+        derivatives.primary(row, J) += true_weight * derivative(row, J);
+        derivatives.secondary(row, J) += surrogate_weight * derivative(row, J);
       }
   }
   return derivatives;
@@ -503,7 +547,7 @@ KokkosSCZMInterfaceKernelTotalLagrangian::computeQpJacobianWithColumn(
     const unsigned int neighbor_qp,
     AssemblyDatum & elem_datum,
     AssemblyDatum & neighbor_datum,
-    const Moose::Kokkos::Real3 & avg_grad_phi,
+    const JacobianColumnData & column_data,
     const JacobianQpData & recovered_derivatives) const
 {
   return computeJacobianComponent(type,
@@ -514,7 +558,7 @@ KokkosSCZMInterfaceKernelTotalLagrangian::computeQpJacobianWithColumn(
                                   neighbor_qp,
                                   elem_datum,
                                   neighbor_datum,
-                                  avg_grad_phi,
+                                  column_data.avg_grad_phi,
                                   recovered_derivatives);
 }
 
@@ -557,7 +601,7 @@ KokkosSCZMInterfaceKernelTotalLagrangian::computeQpOffDiagJacobianWithColumn(
     const unsigned int neighbor_qp,
     AssemblyDatum & elem_datum,
     AssemblyDatum & neighbor_datum,
-    const Moose::Kokkos::Real3 & avg_grad_phi,
+    const JacobianColumnData & column_data,
     const JacobianQpData & recovered_derivatives) const
 {
   for (unsigned int component_j = 0; component_j < _ndisp; ++component_j)
@@ -570,7 +614,7 @@ KokkosSCZMInterfaceKernelTotalLagrangian::computeQpOffDiagJacobianWithColumn(
                                       neighbor_qp,
                                       elem_datum,
                                       neighbor_datum,
-                                      avg_grad_phi,
+                                      column_data.avg_grad_phi,
                                       recovered_derivatives);
 
   return 0;
@@ -859,35 +903,29 @@ KokkosSCZMInterfaceKernelTotalLagrangian::stressDerivative(
   return derivative;
 }
 
-KOKKOS_FUNCTION inline Real
+KOKKOS_FUNCTION inline Moose::Kokkos::Real33
 KokkosSCZMInterfaceKernelTotalLagrangian::volumeStressDerivative(
-    const unsigned int stress_row,
-    const unsigned int component_j,
-    const unsigned int volume_qp,
-    AssemblyDatum & volume_datum,
-    const Moose::Kokkos::Real3 & direction,
+    const unsigned int component,
+    const unsigned int qp,
+    AssemblyDatum & volume,
     const Moose::Kokkos::Real3 & grad_phi,
-    const Moose::Kokkos::Real3 & avg_grad_phi) const
+    const Real average_contraction) const
 {
-  const auto tangent = _volume_tangent(volume_datum, volume_qp);
-  Real derivative = 0.0;
-  for (unsigned int J = 0; J < _ndisp; ++J)
-    for (unsigned int L = 0; L < _ndisp; ++L)
-      derivative += direction(J) * tangent(stress_row, J, component_j, L) * grad_phi(L);
+  Moose::Kokkos::Real33 derivative(0);
+  const auto tangent = _volume_tangent(volume, qp);
+  for (unsigned int row = 0; row < _ndisp; ++row)
+    for (unsigned int J = 0; J < _ndisp; ++J)
+      for (unsigned int L = 0; L < _ndisp; ++L)
+        derivative(row, J) += tangent(row, J, component, L) * grad_phi(L);
 
   if (_volumetric_locking_correction)
   {
-    const auto F_avg_invT = _volume_F_avg_invT(volume_datum, 0);
-    Real average_contraction = 0.0;
-    for (unsigned int L = 0; L < _ndisp; ++L)
-      average_contraction += F_avg_invT(component_j, L) * avg_grad_phi(L);
-
-    const auto A = _volume_fbar_A(volume_datum, volume_qp);
-    const Real gamma_over_3 = _volume_fbar_gamma_over_3(volume_datum, volume_qp);
-    for (unsigned int J = 0; J < _ndisp; ++J)
-      derivative += direction(J) * A(stress_row, J) * gamma_over_3 * average_contraction;
+    const auto A = _volume_fbar_A(volume, qp);
+    const Real gamma_over_3 = _volume_fbar_gamma_over_3(volume, qp);
+    for (unsigned int row = 0; row < _ndisp; ++row)
+      for (unsigned int J = 0; J < _ndisp; ++J)
+        derivative(row, J) += A(row, J) * gamma_over_3 * average_contraction;
   }
-
   return derivative;
 }
 

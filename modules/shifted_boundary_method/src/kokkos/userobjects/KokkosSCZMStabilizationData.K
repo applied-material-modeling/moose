@@ -25,6 +25,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <memory>
+#include <string>
+#include <unordered_map>
 
 registerKokkosInterfaceUserObject("ShiftedBoundaryMethodApp", KokkosSCZMStabilizationData);
 
@@ -161,8 +165,7 @@ KokkosSCZMStabilizationData::KokkosSCZMStabilizationData(const KokkosSCZMStabili
     _robin_W(object._robin_W),
     _inverse_robin_tangent(object._inverse_robin_tangent),
     _robin_weighted_dF(object._robin_weighted_dF),
-    _recovery_offsets(object._recovery_offsets),
-    _recovery_weights(object._recovery_weights),
+    _recovery_accessor(object._recovery_accessor),
     _displacement_jump_global(object._displacement_jump_global),
     _czm_total_rotation(object._czm_total_rotation),
     _czm_reference_rotation(object._czm_reference_rotation),
@@ -617,24 +620,153 @@ KokkosSCZMStabilizationData::initializeRecovery()
   if (!_element_linear_recovery || _recovery_initialized)
     return;
 
+  TIME_SECTION("initializeRecovery", 2, "Initializing SCZM Stress Recovery");
+
+  using CODType = Eigen::CompleteOrthogonalDecomposition<RealEigenMatrix>;
+  struct CachedElementSamples
+  {
+    Point centroid;
+    std::vector<Point> points;
+    const CODType * cod = nullptr;
+  };
+  std::unordered_map<std::string, std::unique_ptr<CODType>> cod_cache;
+  std::unordered_map<dof_id_type, CachedElementSamples> elem_sample_cache;
+
+  using Recovery = Moose::Kokkos::SCZM::RecoveryAccessor;
+  const auto & mesh = _fe_problem.mesh();
+  const auto & assembly = kokkosAssembly();
+  auto & recovery = _recovery_accessor;
+  const auto dim = mesh.dimension();
+  const auto tensor_qps = 1u << dim;
+  const Real gauss = 1.0 / std::sqrt(3.0);
+  // The cached reference rule is checked at roundoff, independently of physical mesh scale.
+  // libMesh computes the Gauss coordinates with a few floating-point operations; 64 ulp absorbs
+  // that roundoff while still rejecting any other rule, whose points differ at O(1).
+  const Real rule_tol = 64 * std::numeric_limits<Real>::epsilon();
+  // Per element, the sign pattern of each volume QP packed into dim bits per QP. Zero marks an
+  // element without a usable rule; a valid rule has 2^dim distinct patterns, so it is never zero.
+  std::unordered_map<dof_id_type, unsigned int> tensor_rules;
+  std::unordered_map<dof_id_type, unsigned int> moment_rules;
+  unsigned int min_rule = std::numeric_limits<unsigned int>::max();
+  unsigned int max_rule = 0;
+  const bool eligible_dimension = dim == _ndisp && (dim == 2 || dim == 3);
+  dof_id_type n_elements = 0;
+
   dof_id_type n_qps = 0;
   dof_id_type n_weights = 0;
   Real maximum_amplification = 0.0;
   for (const auto & face : kokkosInterfaceFaces())
   {
     n_qps = std::max(n_qps, face.qp_map_offset + face.n_qps);
-    auto primary =
-        Moose::Kokkos::makePrimaryInterfaceDatum<Datum>(face, kokkosAssembly(), kokkosSystems());
-    auto neighbor =
-        Moose::Kokkos::makeNeighborInterfaceDatum<Datum>(face, kokkosAssembly(), kokkosSystems());
-    Datum primary_volume(
-        face.elem, libMesh::invalid_uint, face.neighbor, kokkosAssembly(), kokkosSystems(), true);
-    Datum neighbor_volume(
-        face.neighbor, libMesh::invalid_uint, face.elem, kokkosAssembly(), kokkosSystems(), true);
-    n_weights += 2 * face.n_qps * (primary_volume.n_qps() + neighbor_volume.n_qps());
+    for (const auto side : make_range(2))
+    {
+      const auto eid = side == 0 ? face.elem : face.neighbor;
+      const auto other = side == 0 ? face.neighbor : face.elem;
+      const auto id = side == 0 ? face.elem_id : face.neighbor_id;
+      Datum volume(eid, libMesh::invalid_uint, other, assembly, kokkosSystems(), true);
+      const auto [it, inserted] = tensor_rules.try_emplace(id, 0);
+      if (!inserted)
+      {
+        if (!libmesh_map_find(moment_rules, static_cast<dof_id_type>(eid)))
+          n_weights += 2 * face.n_qps * volume.n_qps();
+        continue;
+      }
+
+      const auto & elem = *mesh.elemPtr(id);
+      const auto & info = assembly.kokkosMesh().getElementInfo(eid);
+      if (elem.mapping_type() == libMesh::LAGRANGE_MAP && elem.dim() == dim &&
+          (elem.type() == HEX8 || elem.type() == QUAD4) && volume.n_qps() == tensor_qps)
+      {
+        unsigned int seen = 0;
+        unsigned int order = 0;
+        for (const auto qp : make_range(tensor_qps))
+        {
+          const auto & sample = assembly.getReferenceQPoint(info, qp);
+          unsigned int signs = 0;
+          bool gauss_point = true;
+          for (const auto d : make_range(dim))
+          {
+            signs |= static_cast<unsigned int>(sample(d) > 0.0) << d;
+            gauss_point &= std::abs(std::abs(sample(d)) - gauss) <= rule_tol;
+          }
+          if (!gauss_point || (seen & (1u << signs)))
+            break;
+          seen |= 1u << signs;
+          order |= signs << (dim * qp);
+        }
+        if (seen == (1u << tensor_qps) - 1)
+          it->second = order;
+      }
+
+      bool use_moments = eligible_dimension && it->second;
+      if (use_moments && elem.type() == QUAD4)
+      {
+        // QUAD4 recovery is defined in physical x/y. Reference weights are equivalent only
+        // under an invertible affine map in that plane.
+        const auto a = elem.point(1) - elem.point(0);
+        const auto b = elem.point(3) - elem.point(0);
+        const auto scale = std::max(a.norm(), b.norm());
+        const auto area = a(0) * b(1) - a(1) * b(0);
+        const auto closure = elem.point(2) - elem.point(1) - b;
+        // Scale roundoff in the affine-map check by the smallest altitude so that an
+        // apparent parallelogram does not pass solely because one edge is long. The closure
+        // carries coordinate roundoff eps * |x|, so it is compared with the libMesh affine
+        // tolerance (TOLERANCE^2, as in Elem::has_affine_map()) rather than with rule_tol,
+        // which would reject affine elements once |x| / h exceeds about 64.
+        use_moments = a(2) == 0.0 && b(2) == 0.0 && closure(2) == 0.0 &&
+                      area > rule_tol * scale * scale &&
+                      closure.norm() * scale <= libMesh::TOLERANCE * libMesh::TOLERANCE * area;
+      }
+      const unsigned int moment_rule = use_moments ? it->second : 0;
+      moment_rules.emplace(eid, moment_rule);
+      n_elements = std::max(n_elements, static_cast<dof_id_type>(eid) + 1);
+      min_rule = std::min(min_rule, moment_rule);
+      max_rule = std::max(max_rule, moment_rule);
+      if (!moment_rule)
+        n_weights += 2 * face.n_qps * volume.n_qps();
+    }
   }
-  _recovery_offsets.create(4 * n_qps);
-  _recovery_weights.create(n_weights);
+
+  // MPI reductions select storage layout, not per-element eligibility. Empty ranks are neutral.
+  mesh.comm().min(min_rule);
+  mesh.comm().max(max_rule);
+  const bool mixed_rules = max_rule && min_rule != max_rule;
+  if (mesh.comm().rank() == 0)
+  {
+    if (mixed_rules)
+      mooseInfoRepeated("Using mixed element-linear stress recovery.");
+    else if (max_rule)
+      mooseInfoRepeated("Using factorized element-linear stress recovery.");
+    else
+      mooseInfoRepeated("Using explicit element-linear stress recovery.");
+  }
+
+  if (max_rule)
+  {
+    recovery.dimension = dim;
+    recovery.gauss = gauss;
+    recovery.targets.create(4 * n_qps);
+    if (mixed_rules)
+    {
+      // Contiguous local IDs also cover the ghost elements adjacent to interface faces.
+      recovery.element_rules.create(n_elements);
+      for (const auto & [eid, rule] : moment_rules)
+        recovery.element_rules[eid] = rule;
+    }
+    else
+    {
+      recovery.shared_rule = max_rule;
+      for (const auto qp : make_range(tensor_qps))
+        for (const auto d : make_range(dim))
+          recovery.reference_points[qp](d) =
+              (max_rule & (1u << (dim * qp + d))) ? gauss : -gauss;
+    }
+  }
+  if (!max_rule || mixed_rules)
+  {
+    recovery.offsets.create(4 * n_qps);
+    recovery.weights.create(n_weights);
+  }
 
   dof_id_type next_weight = 0;
   for (const auto & face : kokkosInterfaceFaces())
@@ -654,7 +786,7 @@ KokkosSCZMStabilizationData::initializeRecovery()
       const Point true_point(surrogate_point(0) + distance(0),
                              surrogate_point(1) + distance(1),
                              surrogate_point(2) + distance(2));
-      for (const auto component : make_range(_fe_problem.mesh().dimension()))
+      for (const auto component : make_range(dim))
         if (!std::isfinite(true_point(component)))
           paramError("stress_recovery",
                      "The true-interface point for element ",
@@ -669,46 +801,62 @@ KokkosSCZMStabilizationData::initializeRecovery()
         for (const auto side : make_range(2))
         {
           auto & volume = side == 0 ? primary_volume : neighbor_volume;
-          const auto * const elem =
-              _fe_problem.mesh().elemPtr(side == 0 ? face.elem_id : face.neighbor_id);
+          const auto * const elem = mesh.elemPtr(side == 0 ? face.elem_id : face.neighbor_id);
           const auto n_volume_qps = volume.n_qps();
-          _recovery_offsets[4 * map_index + 2 * target_index + side] = next_weight;
+          const auto target_slot = Recovery::targetIndex(map_index, side == 0, target_index != 0);
+          const auto moment_rule = recovery.ruleForElement(volume.elemID());
+          const bool use_moments = moment_rule != 0;
+          if (!use_moments)
+            recovery.offsets[target_slot] = next_weight;
 
           RealEigenVector weights(n_volume_qps);
           std::vector<Point> reproduction_points(n_volume_qps);
-          const bool analytical_hex8 = elem->type() == HEX8 && n_volume_qps == 8;
           Point reproduction_target = target_point;
-          if (analytical_hex8)
+          // The HEX8 formulation uses reference-space recovery even on distorted elements.
+          const auto rule = libmesh_map_find(tensor_rules, elem->id());
+          if (use_moments || (elem->type() == HEX8 && rule))
           {
-            const Point target = libMesh::FEMap::inverse_map(elem->dim(), elem, target_point);
+            const auto eid = side == 0 ? face.elem : face.neighbor;
+            const auto & info = assembly.kokkosMesh().getElementInfo(eid);
+            Point target;
+            if (dim == 2)
+            {
+              // Invert the certified affine map in physical x/y, the coordinates of the
+              // original QUAD4 fit. Solving in that plane avoids inverse-map normal equations.
+              const auto & origin = elem->point(0);
+              const auto a = elem->point(1) - origin;
+              const auto b = elem->point(3) - origin;
+              const auto delta = target_point - origin;
+              const auto area = a(0) * b(1) - a(1) * b(0);
+              target(0) = 2.0 * (delta(0) * b(1) - delta(1) * b(0)) / area - 1.0;
+              target(1) = 2.0 * (a(0) * delta(1) - a(1) * delta(0)) / area - 1.0;
+            }
+            else if (assembly.hasSharedAffinePhysicalMap(info.subdomain))
+            {
+              const auto & inverse = assembly.getAffineJacobian(info.subdomain);
+              for (const auto d : make_range(dim))
+                target(d) = inverse(d, d) * (target_point(d) - elem->point(0)(d)) - 1.0;
+            }
+            else
+              target = libMesh::FEMap::inverse_map(dim, elem, target_point);
+
             reproduction_target = target;
-            for (const auto component : make_range(elem->dim()))
-              if (!std::isfinite(target(component)))
+            for (const auto d : make_range(dim))
+              if (!std::isfinite(target(d)))
                 paramError("stress_recovery",
-                           "The inverse-mapped true-interface point for element ",
+                           "The inverse-mapped interface point for element ",
                            elem->id(),
                            " is non-finite.");
-            for (const auto volume_qp : make_range(n_volume_qps))
+
+            const Moose::Kokkos::Real3 t(target(0), target(1), target(2));
+            if (use_moments)
+              recovery.targets[target_slot] = t;
+            for (const auto qp : make_range(n_volume_qps))
             {
-              const auto x = volume.q_point(volume_qp);
-              for (const auto component : make_range(elem->dim()))
-                if (!std::isfinite(x(component)))
-                  paramError("stress_recovery",
-                             "Element ",
-                             elem->id(),
-                             " has a non-finite volume quadrature point.");
-              const Point physical_point(x(0), x(1), x(2));
-              const Point sample = libMesh::FEMap::inverse_map(elem->dim(), elem, physical_point);
-              reproduction_points[volume_qp] = sample;
-              for (const auto component : make_range(elem->dim()))
-                if (!std::isfinite(sample(component)))
-                  paramError("stress_recovery",
-                             "A volume quadrature point inverse map for element ",
-                             elem->id(),
-                             " is non-finite.");
-              weights(volume_qp) = (1.0 + 3.0 * (target(0) * sample(0) + target(1) * sample(1) +
-                                                 target(2) * sample(2))) /
-                                   8.0;
+              const auto xi = use_moments ? recovery.referencePoint(moment_rule, qp)
+                                          : assembly.getReferenceQPoint(info, qp);
+              reproduction_points[qp] = Point(xi(0), xi(1), xi(2));
+              weights(qp) = Recovery::analyticalWeight(t, xi, dim);
             }
           }
           else
@@ -724,32 +872,79 @@ KokkosSCZMStabilizationData::initializeRecovery()
                          basis_size,
                          " samples required for affine stress recovery.");
 
-            RealEigenMatrix design(n_volume_qps, basis_size);
-            for (const auto volume_qp : make_range(n_volume_qps))
+            auto elem_it = elem_sample_cache.find(elem->id());
+            if (elem_it == elem_sample_cache.end())
             {
-              const auto point = volume.q_point(volume_qp);
-              reproduction_points[volume_qp] = Point(point(0), point(1), point(2));
-              design(volume_qp, 0) = 1.0;
-              for (const auto component : make_range(elem->dim()))
+              CachedElementSamples samples;
+              samples.points.resize(n_volume_qps);
+              Point centroid;
+              for (const auto volume_qp : make_range(n_volume_qps))
               {
-                if (!std::isfinite(point(component)))
-                  paramError("stress_recovery",
-                             "Element ",
-                             elem->id(),
-                             " has a non-finite volume quadrature point.");
-                design(volume_qp, component + 1) = point(component) - target_point(component);
+                const auto point = volume.q_point(volume_qp);
+                for (const auto component : make_range(elem->dim()))
+                  if (!std::isfinite(point(component)))
+                    paramError("stress_recovery",
+                               "Element ",
+                               elem->id(),
+                               " has a non-finite volume quadrature point.");
+                samples.points[volume_qp] = Point(point(0), point(1), point(2));
+                centroid += samples.points[volume_qp];
               }
+              centroid /= static_cast<Real>(n_volume_qps);
+              samples.centroid = centroid;
+
+              // Key by exact IEEE-754 bytes of the centered QP offsets so only identical design
+              // matrices share a COD factorization.
+              std::string cod_key;
+              cod_key.reserve(sizeof(int) + 2 * sizeof(unsigned int) +
+                              n_volume_qps * elem->dim() * sizeof(Real));
+              const int elem_type_int = static_cast<int>(elem->type());
+              const unsigned int dim_u = elem->dim();
+              cod_key.append(reinterpret_cast<const char *>(&elem_type_int), sizeof(elem_type_int));
+              cod_key.append(reinterpret_cast<const char *>(&dim_u), sizeof(dim_u));
+              cod_key.append(reinterpret_cast<const char *>(&n_volume_qps), sizeof(n_volume_qps));
+              for (const auto volume_qp : make_range(n_volume_qps))
+                for (const auto component : make_range(elem->dim()))
+                {
+                  Real centered = samples.points[volume_qp](component) - centroid(component);
+                  if (centered == 0.0)
+                    centered = 0.0;
+                  cod_key.append(reinterpret_cast<const char *>(&centered), sizeof(centered));
+                }
+
+              auto cod_it = cod_cache.find(cod_key);
+              if (cod_it == cod_cache.end())
+              {
+                RealEigenMatrix design(n_volume_qps, basis_size);
+                for (const auto volume_qp : make_range(n_volume_qps))
+                {
+                  design(volume_qp, 0) = 1.0;
+                  for (const auto component : make_range(elem->dim()))
+                    design(volume_qp, component + 1) =
+                        samples.points[volume_qp](component) - centroid(component);
+                }
+                auto decomposition = std::make_unique<CODType>(design.transpose());
+                if (decomposition->rank() != basis_size)
+                  paramError("stress_recovery",
+                             "Volume quadrature points on element ",
+                             elem->id(),
+                             " are rank deficient for affine stress recovery.");
+                cod_it = cod_cache.emplace(std::move(cod_key), std::move(decomposition)).first;
+              }
+              samples.cod = cod_it->second.get();
+              elem_it = elem_sample_cache.emplace(elem->id(), std::move(samples)).first;
             }
 
-            const auto decomposition = design.transpose().completeOrthogonalDecomposition();
-            if (decomposition.rank() != basis_size)
-              paramError("stress_recovery",
-                         "Volume quadrature points on element ",
-                         elem->id(),
-                         " are rank deficient for affine stress recovery.");
-            RealEigenVector target = RealEigenVector::Zero(basis_size);
-            target(0) = 1.0;
-            weights = decomposition.solve(target);
+            const auto & cached = elem_it->second;
+            reproduction_points = cached.points;
+            // Shifting both the design matrix and the RHS by the element QP centroid preserves the
+            // exact affine constraint set sum(w_q)=1, sum(w_q x_q)=x_t and therefore the same
+            // minimum-norm least-squares weights.
+            RealEigenVector rhs(basis_size);
+            rhs(0) = 1.0;
+            for (const auto component : make_range(elem->dim()))
+              rhs(component + 1) = target_point(component) - cached.centroid(component);
+            weights = cached.cod->solve(rhs);
           }
 
           Real coordinate_scale = std::max(1.0, reproduction_target.norm());
@@ -775,7 +970,8 @@ KokkosSCZMStabilizationData::initializeRecovery()
             amplification += std::abs(weight);
             for (const auto component : make_range(elem->dim()))
               affine(component) += weight * point(component);
-            _recovery_weights[next_weight++] = weight;
+            if (!use_moments)
+              recovery.weights[next_weight++] = weight;
           }
 
           if (std::abs(constant - 1.0) > constant_tolerance)
@@ -800,12 +996,20 @@ KokkosSCZMStabilizationData::initializeRecovery()
     }
   }
 
-  _fe_problem.mesh().comm().max(maximum_amplification);
-  if (_fe_problem.mesh().comm().rank() == 0)
+  mooseAssert(next_weight == n_weights, "Explicit recovery weight count does not match allocation");
+  mesh.comm().max(maximum_amplification);
+  if (mesh.comm().rank() == 0)
     mooseInfoRepeated(
         "Maximum element-linear stress recovery weight amplification sum(abs(w_q)) = ",
         maximum_amplification);
-  _recovery_offsets.copyToDevice();
-  _recovery_weights.copyToDevice();
+  if (max_rule)
+    recovery.targets.copyToDevice();
+  if (mixed_rules)
+    recovery.element_rules.copyToDevice();
+  if (!max_rule || mixed_rules)
+  {
+    recovery.offsets.copyToDevice();
+    recovery.weights.copyToDevice();
+  }
   _recovery_initialized = true;
 }

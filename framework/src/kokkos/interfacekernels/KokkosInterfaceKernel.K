@@ -51,7 +51,9 @@ InterfaceKernel::computeJacobian()
 {
   if (DispatcherRegistry::hasUserMethod<JacobianLoop>(type()))
   {
-    _thread.resize(_num_local_jacobian_threads, numKokkosInterfaceFaces());
+    // Each block uses task-local assembly data. The matrix accumulation is atomic
+    // because blocks and adjacent faces can share global DOFs.
+    _thread.resize(_num_local_jacobian_threads, num_jacobian_blocks, numKokkosInterfaceFaces());
     Policy policy(0, _thread.size());
 
     if (!_jacobian_dispatcher)
@@ -68,7 +70,8 @@ InterfaceKernel::computeJacobian()
         kokkosSystem(_kokkos_neighbor_var.sys()).getFieldCoupling(_kokkos_neighbor_var.var());
     const auto n_couplings = std::max(elem_coupling.size(), neighbor_coupling.size());
 
-    _thread.resize(_num_local_jacobian_threads, 2, n_couplings, numKokkosInterfaceFaces());
+    _thread.resize(
+        _num_local_jacobian_threads, num_jacobian_blocks, n_couplings, numKokkosInterfaceFaces());
     Policy policy(0, _thread.size());
 
     if (!_offdiag_jacobian_dispatcher)

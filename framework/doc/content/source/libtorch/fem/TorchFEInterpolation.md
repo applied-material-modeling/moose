@@ -26,6 +26,11 @@ Once the shape function caching is done, this object does not actively update th
 
 The FE context cache is automatically invalidated when the mesh changes, so this object works correctly with mesh adaptivity.
 
+Torch FEM assembly, interpolation, and the kernels supplying NEML2 inputs
+also execute on `NONLINEAR`. This makes current tensors available to a
+standalone Jacobian assembly, including the first automatic-scaling Jacobian
+after checkpoint recovery.
+
 ### Getter methods
 
 Several getter methods are provided to access cached data. All tensors are stored in device memory and are only available after `finalize()` is called.

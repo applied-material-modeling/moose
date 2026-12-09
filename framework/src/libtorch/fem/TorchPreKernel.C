@@ -18,8 +18,9 @@ TorchPreKernel::validParams()
   InputParameters params = TorchKernel::validParams();
   params += MOOSEToNEML2::validParams();
 
+  // A standalone Jacobian can precede the first residual, including on recovery.
   ExecFlagEnum & exec_enum = params.set<ExecFlagEnum>("execute_on", true);
-  exec_enum = {EXEC_INITIAL, EXEC_LINEAR};
+  exec_enum = {EXEC_INITIAL, EXEC_LINEAR, EXEC_NONLINEAR};
   params.suppressParameter<ExecFlagEnum>("execute_on");
 
   return params;

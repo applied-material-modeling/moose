@@ -21,6 +21,10 @@
 #include "libmesh/reference_elem.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <vector>
 
 namespace Moose::Kokkos
 {
@@ -63,6 +67,7 @@ Assembly::init()
   // Initialize quadrature and shape data
 
   initQuadrature();
+  certifyAffineSubdomains();
   initShape();
   cachePhysicalMap();
 }
@@ -294,6 +299,209 @@ Assembly::initQuadrature()
 
   _elem_face_property_idx.copyToDevice();
   _n_elem_face_properties.copyToDevice();
+}
+
+void
+Assembly::certifyAffineSubdomains()
+{
+  // The certificate belongs to the mesh and quadrature of this assembly initialization.
+  _subdomain_affine.destroy();
+  _affine_inv_jacobian.destroy();
+  _affine_jxw.destroy();
+  _affine_qp_offset.destroy();
+
+  if ((_dimension != 2 && _dimension != 3) || _problem.haveDisplaced() ||
+      _problem.adaptivity().isOn())
+    return;
+
+  // Allow roundoff in coordinate differences and box extents, scaled separately on each axis.
+  // Use the same relative threshold to reject boxes with a nearly singular aspect ratio.
+  // The value matches the protected Elem::affine_tol (TOLERANCE^2) that libMesh uses in
+  // Elem::has_affine_map(). It is relative to the element extent h, not to the coordinate
+  // magnitude |x|, so coordinate roundoff eps * |x| passes only while |x| / h stays below about
+  // 1e3. Meshes farther from the origin relative to their element size are not certified and keep
+  // the per-point map.
+  constexpr Real rel_tol = libMesh::TOLERANCE * libMesh::TOLERANCE;
+  const unsigned int dim = _dimension;
+  const auto elem_type = dim == 2 ? libMesh::QUAD4 : libMesh::HEX8;
+  // QUAD4 and HEX8 share the vertex numbering of the bottom face, so nodes 1, 3 and 4 lie on the
+  // reference x, y and z axes through node 0.
+  constexpr std::array<unsigned int, 3> axis_nodes = {1, 3, 4};
+  const auto & ref_elem = libMesh::ReferenceElem::get(elem_type);
+  // Offsets from node 0 in units of the element extents. Components beyond the mesh dimension
+  // stay zero: a 2D element must keep the out-of-plane coordinate of node 0.
+  std::vector<Point> ref_offsets(ref_elem.n_vertices());
+  for (const auto n : index_range(ref_offsets))
+    for (const auto d : make_range(dim))
+      ref_offsets[n](d) = 0.5 * (ref_elem.point(n)(d) + 1.0);
+
+  const auto num_subdomains = kokkosMesh().getNumSubdomains();
+  std::vector<int> eligible(num_subdomains, 0);
+  std::vector<dof_id_type> local_count(num_subdomains, 0);
+  std::vector<Real> min_extent(3 * num_subdomains, std::numeric_limits<Real>::max());
+  std::vector<Real> max_extent(3 * num_subdomains, 0.0);
+  std::vector<unsigned int> elem_type_ids(num_subdomains, libMesh::invalid_uint);
+
+  for (const auto sid : make_range(num_subdomains))
+    eligible[sid] = _coord_type[sid] == Moose::COORD_XYZ;
+
+  auto checkElem = [&](const Elem * elem, const bool is_local)
+  {
+    const auto sid = kokkosMesh().getContiguousSubdomainID(elem->subdomain_id());
+    if (!eligible[sid])
+      return;
+
+    if (elem->type() != elem_type || elem->p_level() != 0 ||
+        elem->mapping_type() != libMesh::LAGRANGE_MAP)
+    {
+      eligible[sid] = 0;
+      return;
+    }
+
+    // Extents beyond the mesh dimension stay zero.
+    const auto & origin = elem->point(0);
+    Point h;
+    for (const auto d : make_range(dim))
+      h(d) = elem->point(axis_nodes[d])(d) - origin(d);
+    Real h_max = 0;
+    Real h_min = std::numeric_limits<Real>::max();
+    for (const auto d : make_range(dim))
+    {
+      h_max = std::max(h_max, h(d));
+      h_min = std::min(h_min, h(d));
+    }
+    if (!(h_min > 0) || !std::isfinite(h_max) || h_min <= rel_tol * h_max)
+    {
+      eligible[sid] = 0;
+      return;
+    }
+
+    // Match the oriented reference vertices, including the cross-axis coordinates. Coordinates
+    // beyond the mesh dimension have no extent of their own and are compared against h_max.
+    for (const auto n : index_range(ref_offsets))
+      for (const auto d : make_range(3))
+        if (!(std::abs((elem->point(n)(d) - origin(d)) - ref_offsets[n](d) * h(d)) <=
+              rel_tol * (d < dim ? h(d) : h_max)))
+        {
+          eligible[sid] = 0;
+          return;
+        }
+
+    for (const auto d : make_range(dim))
+    {
+      const auto index = 3 * sid + d;
+      min_extent[index] = std::min(min_extent[index], h(d));
+      max_extent[index] = std::max(max_extent[index], h(d));
+      if (max_extent[index] - min_extent[index] > rel_tol * max_extent[index])
+      {
+        eligible[sid] = 0;
+        return;
+      }
+    }
+
+    auto & elem_type_id = elem_type_ids[sid];
+    if (elem_type_id == libMesh::invalid_uint)
+    {
+      elem_type_id = kokkosMesh().getElementTypeID(elem);
+      // A single reference rule is cached per subdomain and element type/p-level.
+      const auto & points = _q_points(sid, elem_type_id);
+      const auto & weights = _weights(sid, elem_type_id);
+      if (!weights.size() || points.size() != weights.size())
+        eligible[sid] = 0;
+      else
+        for (const auto qp : make_range(weights.size()))
+        {
+          const auto & xi = points[qp];
+          if (!std::isfinite(xi(0)) || !std::isfinite(xi(1)) || !std::isfinite(xi(2)) ||
+              !std::isfinite(weights[qp]))
+          {
+            eligible[sid] = 0;
+            break;
+          }
+        }
+    }
+
+    if (is_local)
+      ++local_count[sid];
+  };
+
+  for (const auto * elem : *_mesh.getActiveLocalElementRange())
+    checkElem(elem, true);
+
+  for (const auto & [elem, _] : kokkosMesh().getGhostElemIdMapping())
+    checkElem(elem, false);
+
+  _problem.comm().min(eligible);
+  if (std::any_of(eligible.begin(), eligible.end(), [](const int candidate) { return candidate; }))
+  {
+    // Reduce the bounds of all inspected elements, then use the same extents on every rank.
+    _problem.comm().min(min_extent);
+    _problem.comm().max(max_extent);
+  }
+
+  std::vector<dof_id_type> counts = {0, kokkosMesh().getNumLocalElements()};
+  for (const auto sid : make_range(num_subdomains))
+  {
+    const auto elem_type_id = elem_type_ids[sid];
+    if (!eligible[sid] || elem_type_id == libMesh::invalid_uint)
+      continue;
+
+    const auto offset = 3 * sid;
+    const Point h(max_extent[offset], max_extent[offset + 1], max_extent[offset + 2]);
+    bool uniform = true;
+    Real det_j = 1;
+    Real33 inv_j(0.0);
+    for (const auto d : make_range(dim))
+    {
+      uniform &= h(d) - min_extent[offset + d] <= rel_tol * h(d);
+      det_j *= 0.5 * h(d);
+      inv_j(d, d) = 2 / h(d);
+      uniform &= std::isfinite(inv_j(d, d));
+    }
+    if (!uniform || !(det_j > 0) || !std::isfinite(det_j))
+      continue;
+
+    if (!_subdomain_affine.size())
+    {
+      _subdomain_affine.create(num_subdomains);
+      _subdomain_affine = false;
+      _affine_inv_jacobian.create(num_subdomains);
+      _affine_jxw.create(num_subdomains);
+      _affine_qp_offset.create(num_subdomains);
+    }
+
+    _subdomain_affine[sid] = true;
+    _affine_inv_jacobian[sid] = inv_j;
+
+    const auto & weights = _weights(sid, elem_type_id);
+    const auto & points = _q_points(sid, elem_type_id);
+    _affine_jxw[sid].create(weights.size());
+    _affine_qp_offset[sid].create(points.size());
+    for (const auto qp : make_range(weights.size()))
+    {
+      _affine_jxw[sid][qp] = det_j * weights[qp];
+      const auto & xi = points[qp];
+      // h is zero beyond the mesh dimension, so those offsets vanish.
+      _affine_qp_offset[sid][qp] =
+          Real3(0.5 * (xi(0) + 1.0) * h(0), 0.5 * (xi(1) + 1.0) * h(1), 0.5 * (xi(2) + 1.0) * h(2));
+    }
+
+    counts[0] += local_count[sid];
+  }
+
+  _problem.comm().sum(counts);
+  if (counts[0])
+    _problem.console() << "Kokkos assembly shares the affine " << (dim == 2 ? "QUAD4" : "HEX8")
+                       << " volume physical map of " << counts[0] << " of " << counts[1]
+                       << " elements." << std::endl;
+
+  if (_subdomain_affine.size())
+  {
+    _subdomain_affine.copyToDevice();
+    _affine_inv_jacobian.copyToDevice();
+    _affine_jxw.copyToDeviceNested();
+    _affine_qp_offset.copyToDeviceNested();
+  }
 }
 
 void
@@ -654,36 +862,46 @@ Assembly::cachePhysicalMap()
   _jxw.create(num_subdomains);
   _xyz.create(num_subdomains);
 
+  bool needs_device_cache = false;
   for (auto subdomain : _mesh.meshSubdomains())
   {
     auto sid = kokkosMesh().getContiguousSubdomainID(subdomain);
+    if (hasSharedAffinePhysicalMap(sid))
+      continue;
 
-    _jacobian[sid].createDevice(_n_subdomain_qps[sid]);
-    _jxw[sid].createDevice(_n_subdomain_qps[sid]);
-    _xyz[sid].createDevice(_n_subdomain_qps[sid]);
+    const auto n_qps = _n_subdomain_qps[sid];
+    _jacobian[sid].createDevice(n_qps);
+    _jxw[sid].createDevice(n_qps);
+    _xyz[sid].createDevice(n_qps);
+    needs_device_cache |= n_qps > 0;
   }
 
   _jacobian.copyToDeviceNested();
   _jxw.copyToDeviceNested();
   _xyz.copyToDeviceNested();
 
-  ::Kokkos::RangePolicy<ExecSpace, ::Kokkos::IndexType<ThreadID>> policy(0, num_elems);
-  ::Kokkos::parallel_for(policy, *this);
-  ::Kokkos::fence();
+  if (needs_device_cache && num_elems > 0)
+  {
+    ::Kokkos::RangePolicy<ExecSpace, ::Kokkos::IndexType<ThreadID>> policy(0, num_elems);
+    ::Kokkos::parallel_for(policy, *this);
+    ::Kokkos::fence();
+  }
 }
 
 KOKKOS_FUNCTION void
 Assembly::operator()(const ThreadID tid) const
 {
   auto info = kokkosMesh().getElementInfo(tid);
-  auto offset = getQpOffset(info);
+  if (hasSharedAffinePhysicalMap(info.subdomain))
+    return;
 
-  auto jacobian = &_jacobian[info.subdomain][offset];
-  auto jxw = &_jxw[info.subdomain][offset];
-  auto xyz = &_xyz[info.subdomain][offset];
-
+  const auto offset = getQpOffset(info);
   for (unsigned int qp = 0; qp < getNumQps(info); ++qp)
-    computePhysicalMap(info, qp, &jacobian[qp], &jxw[qp], &xyz[qp]);
+    computePhysicalMap(info,
+                       qp,
+                       &_jacobian[info.subdomain][offset + qp],
+                       &_jxw[info.subdomain][offset + qp],
+                       &_xyz[info.subdomain][offset + qp]);
 }
 
 } // namespace Moose::Kokkos

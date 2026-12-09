@@ -184,6 +184,10 @@ protected:
   const VariableGradient _grad_u_neighbor;
 
 private:
+  // Each interface has two row sides and two column sides.
+  static constexpr unsigned int num_jacobian_blocks = 4;
+
+  KOKKOS_FUNCTION static Moose::DGJacobianType jacobianBlock(unsigned int block);
   template <typename Derived>
   KOKKOS_FUNCTION void computeResidualInternal(const Derived & kernel,
                                                const InterfaceFaceRecord & face,
@@ -249,43 +253,45 @@ InterfaceKernel::operator()(ResidualLoop, const ThreadID tid, const Derived & ke
                           Moose::Neighbor);
 }
 
+KOKKOS_FUNCTION inline Moose::DGJacobianType
+InterfaceKernel::jacobianBlock(const unsigned int block)
+{
+  constexpr Moose::DGJacobianType blocks[num_jacobian_blocks] = {Moose::ElementElement,
+                                                                 Moose::ElementNeighbor,
+                                                                 Moose::NeighborElement,
+                                                                 Moose::NeighborNeighbor};
+  return blocks[block];
+}
+
 template <typename Derived>
 KOKKOS_FUNCTION void
 InterfaceKernel::operator()(JacobianLoop, const ThreadID tid, const Derived & kernel) const
 {
-  const auto & face = kokkosInterfaceFace(_thread(tid, 1));
+  const auto type = jacobianBlock(_thread(tid, 1));
+  const auto & face = kokkosInterfaceFace(_thread(tid, 2));
+  const bool col_is_neighbor = type == Moose::ElementNeighbor || type == Moose::NeighborNeighbor;
+  const auto col_var = col_is_neighbor ? _kokkos_neighbor_var.var() : _kokkos_var.var();
 
-  auto elem_column_datum = makePrimaryInterfaceDatum<AssemblyDatum>(
-      face, kokkosAssembly(), kokkosSystems(), _kokkos_var, _kokkos_var.var());
-  auto neighbor_row_elem_column_datum = makeNeighborInterfaceDatum<AssemblyDatum>(
-      face, kokkosAssembly(), kokkosSystems(), _kokkos_neighbor_var, _kokkos_var.var());
-  auto elem_row_neighbor_column_datum = makePrimaryInterfaceDatum<AssemblyDatum>(
-      face, kokkosAssembly(), kokkosSystems(), _kokkos_var, _kokkos_neighbor_var.var());
-  auto neighbor_column_datum = makeNeighborInterfaceDatum<AssemblyDatum>(
-      face, kokkosAssembly(), kokkosSystems(), _kokkos_neighbor_var, _kokkos_neighbor_var.var());
+  auto elem_datum = makePrimaryInterfaceDatum<AssemblyDatum>(
+      face, kokkosAssembly(), kokkosSystems(), _kokkos_var, col_var);
+  auto neighbor_datum = makeNeighborInterfaceDatum<AssemblyDatum>(
+      face, kokkosAssembly(), kokkosSystems(), _kokkos_neighbor_var, col_var);
 
-  elem_column_datum.set_local_parallel(_thread(tid, 0), _thread.size(0));
-  neighbor_row_elem_column_datum.set_local_parallel(_thread(tid, 0), _thread.size(0));
-  elem_row_neighbor_column_datum.set_local_parallel(_thread(tid, 0), _thread.size(0));
-  neighbor_column_datum.set_local_parallel(_thread(tid, 0), _thread.size(0));
+  elem_datum.set_local_parallel(_thread(tid, 0), _thread.size(0));
+  neighbor_datum.set_local_parallel(_thread(tid, 0), _thread.size(0));
 
-  computeJacobianInternal(
-      kernel, face, elem_column_datum, neighbor_row_elem_column_datum, Moose::ElementElement);
-  computeJacobianInternal(
-      kernel, face, elem_row_neighbor_column_datum, neighbor_column_datum, Moose::ElementNeighbor);
-  computeJacobianInternal(
-      kernel, face, elem_column_datum, neighbor_row_elem_column_datum, Moose::NeighborElement);
-  computeJacobianInternal(
-      kernel, face, elem_row_neighbor_column_datum, neighbor_column_datum, Moose::NeighborNeighbor);
+  computeJacobianInternal(kernel, face, elem_datum, neighbor_datum, type);
 }
 
 template <typename Derived>
 KOKKOS_FUNCTION void
 InterfaceKernel::operator()(OffDiagJacobianLoop, const ThreadID tid, const Derived & kernel) const
 {
-  const bool row_is_neighbor = _thread(tid, 1);
+  const auto type = jacobianBlock(_thread(tid, 1));
+  const bool row_is_neighbor = type == Moose::NeighborElement || type == Moose::NeighborNeighbor;
   const auto & row_var = row_is_neighbor ? _kokkos_neighbor_var : _kokkos_var;
-  const auto & coupling = kokkosSystem(row_var.sys()).getFieldCoupling(row_var.var());
+  const auto & system = kokkosSystem(row_var.sys());
+  const auto & coupling = system.getFieldCoupling(row_var.var());
   const auto coupling_index = _thread(tid, 2);
   if (coupling_index >= coupling.size())
     return;
@@ -295,13 +301,9 @@ InterfaceKernel::operator()(OffDiagJacobianLoop, const ThreadID tid, const Deriv
     return;
 
   const auto & face = kokkosInterfaceFace(_thread(tid, 3));
-  const auto & system = kokkosSystem(row_var.sys());
-  const bool active_on_elem =
-      system.isVariableActive(jvar, kokkosMesh().getElementInfo(face.elem).subdomain);
-  const bool active_on_neighbor =
-      system.isVariableActive(jvar, kokkosMesh().getElementInfo(face.neighbor).subdomain);
-
-  if (!active_on_elem && !active_on_neighbor)
+  const bool col_is_neighbor = type == Moose::ElementNeighbor || type == Moose::NeighborNeighbor;
+  const auto col_elem = col_is_neighbor ? face.neighbor : face.elem;
+  if (!system.isVariableActive(jvar, kokkosMesh().getElementInfo(col_elem).subdomain))
     return;
 
   auto elem_datum = makePrimaryInterfaceDatum<AssemblyDatum>(
@@ -312,24 +314,7 @@ InterfaceKernel::operator()(OffDiagJacobianLoop, const ThreadID tid, const Deriv
   elem_datum.set_local_parallel(_thread(tid, 0), _thread.size(0));
   neighbor_datum.set_local_parallel(_thread(tid, 0), _thread.size(0));
 
-  if (!row_is_neighbor)
-  {
-    if (active_on_elem)
-      computeOffDiagJacobianInternal(
-          kernel, face, elem_datum, neighbor_datum, Moose::ElementElement);
-    if (active_on_neighbor)
-      computeOffDiagJacobianInternal(
-          kernel, face, elem_datum, neighbor_datum, Moose::ElementNeighbor);
-  }
-  else
-  {
-    if (active_on_elem)
-      computeOffDiagJacobianInternal(
-          kernel, face, elem_datum, neighbor_datum, Moose::NeighborElement);
-    if (active_on_neighbor)
-      computeOffDiagJacobianInternal(
-          kernel, face, elem_datum, neighbor_datum, Moose::NeighborNeighbor);
-  }
+  computeOffDiagJacobianInternal(kernel, face, elem_datum, neighbor_datum, type);
 }
 
 template <typename Derived>

@@ -73,7 +73,6 @@
     custom_cmp = 'tl_sczm.cmp'
     capabilities = 'kokkos & libtorch & neml2'
     compute_devices = cuda
-    recover = false
-    requirement = 'The system shall reproduce the three-dimensional host total-Lagrangian F-bar crystal-plasticity and total-Lagrangian shifted cohesive-zone solution when the bulk and interface NEML2 updates, Kokkos assembly, and PETSc MATHYPRE solve all run on the CUDA device.'
+    requirement = 'The system shall reproduce the three-dimensional host total-Lagrangian F-bar crystal-plasticity and total-Lagrangian shifted cohesive-zone solution when the bulk and interface NEML2 updates, Kokkos assembly, and PETSc MATHYPRE solve all run on the CUDA device, including checkpoint recovery with automatic scaling enabled.'
   []
 []

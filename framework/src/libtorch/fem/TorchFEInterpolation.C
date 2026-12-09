@@ -35,7 +35,7 @@ TorchFEInterpolation::validParams()
       "assembly", "The TorchAssembly object to use to provide assembly information");
 
   ExecFlagEnum execute_options = MooseUtils::getDefaultExecFlagEnum();
-  execute_options = {EXEC_INITIAL, EXEC_LINEAR};
+  execute_options = {EXEC_INITIAL, EXEC_LINEAR, EXEC_NONLINEAR};
   params.set<ExecFlagEnum>("execute_on") = execute_options;
   params.suppressParameter<ExecFlagEnum>("execute_on");
 

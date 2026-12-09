@@ -488,6 +488,18 @@ It is useful for protecting Kokkos codes in header files that can be included in
 However, it is important to note that `MOOSE_KOKKOS_SCOPE` should not be used to protect member variables or virtual member functions in a class, as it can make CPU and GPU compiler see inconsistent class definitions having different sizes and cause memory misalignment.
 It is primarily used to protect inlined GPU functions with the `KOKKOS_FUNCTION` specifier in header files or non-virtual CPU functions that are not allowed to be called in non-Kokkos source files.
 
+## Shared Volume Geometry
+
+During Kokkos assembly initialization, each static Cartesian block of QUAD4 (2D) or HEX8 (3D) elements is checked for uniform, axis-aligned elements with a compatible reference quadrature rule.
+Certification tests the coordinates of the oriented nodes and uses element extents from across MPI ranks.
+Imported meshes and voxel domains can qualify regardless of element numbering or exterior shape.
+
+Certified blocks share the inverse Jacobian and quadrature weights.
+Physical quadrature points are reconstructed by translating the shared offsets.
+Uncertified blocks and side integration use the generic physical map.
+The certificate is rebuilt whenever Kokkos assembly is initialized.
+Kokkos continues to reject displaced meshes and adaptivity.
+
 ## Kokkos-MOOSE Objects
 
 The following objects are currently available in Kokkos-MOOSE:

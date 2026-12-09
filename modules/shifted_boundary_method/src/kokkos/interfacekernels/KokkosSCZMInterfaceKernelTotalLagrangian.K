@@ -353,8 +353,7 @@ KokkosSCZMInterfaceKernelTotalLagrangian::prepareStabilization(const bool need_t
   // The producer builds the recovery arrays on its first preparation
   if (_element_linear_recovery && !_recovery_initialized)
   {
-    _recovery_offsets = _stabilization_data->recoveryOffsets();
-    _recovery_weights = _stabilization_data->hostRecoveryWeights();
+    _recovery_accessor = _stabilization_data->recoveryAccessor();
     _recovery_initialized = true;
   }
 }

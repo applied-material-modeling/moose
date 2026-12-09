@@ -89,6 +89,30 @@ If the local Robin solve fails at any quadrature point, the object flags an exce
 problem so that the nonlinear solve stops and the time step can be cut back, instead of assembling
 an invalid traction.
 
+## Element-linear stress recovery
+
+With `stress_recovery = element_linear`, recovery automatically uses reference-space
+moments on each eligible interface-adjacent affine QUAD4 or HEX8 with a tensor
+volume rule containing two Gauss points per direction. HEX8 recovery is linear
+in reference coordinates, so distorted HEX8 elements qualify; QUAD4 recovery
+is linear in physical coordinates, which agrees with reference space only
+under an affine map.
+The check includes ghost elements. MPI reductions select the storage layout
+without disabling eligible elements. When every element uses the same eligible
+ordered rule, recovery shares its reference points without a per-element lookup.
+Otherwise, each eligible element retains its own quadrature-point ordering,
+while ineligible elements use explicit weights. For dimension $d$, there
+are $2^d$ samples $\xi_q$ and $d+1$ moments. The recovery weight at reference
+target $t$ is $(1 + 3 t \cdot \xi_q) / 2^d$. Stress and its linearization,
+including the F-bar contribution, reuse the moments across interface points.
+
+For elements that fail certification, recovery stores explicit weights. Generic recovery
+uses a physical-space least-squares solve, including on distorted QUAD4
+elements. The setup reuses complete orthogonal decompositions for identical
+ordered, centered volume quadrature points on each MPI rank. HEX8 elements
+with the tensor Gauss rule retain reference-space recovery on distorted
+meshes and when explicit weights are needed.
+
 !syntax parameters /UserObjects/KokkosSCZMStabilizationData
 
 !syntax inputs /UserObjects/KokkosSCZMStabilizationData

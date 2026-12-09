@@ -300,6 +300,30 @@ public:
     return _is_vector_fe_type[fe_type];
   }
   /**
+   * Get whether all elements of a subdomain share one affine volume physical map, which holds for
+   * uniform axis-aligned QUAD4 (2D) or HEX8 (3D) elements in Cartesian coordinates
+   * @param subdomain The contiguous subdomain ID
+   * @returns Whether the subdomain shares an affine volume physical map
+   */
+  KOKKOS_FUNCTION bool hasSharedAffinePhysicalMap(ContiguousSubdomainID subdomain) const
+  {
+    return _subdomain_affine.size() && _subdomain_affine[subdomain];
+  }
+  /**
+   * Get the shared affine inverse Jacobian for a certified subdomain
+   */
+  KOKKOS_FUNCTION const Real33 & getAffineJacobian(ContiguousSubdomainID subdomain) const
+  {
+    return _affine_inv_jacobian[subdomain];
+  }
+  /**
+   * Get the shared affine JxW for a certified subdomain and quadrature point
+   */
+  KOKKOS_FUNCTION Real getAffineJxW(ContiguousSubdomainID subdomain, unsigned int qp) const
+  {
+    return _affine_jxw[subdomain][qp];
+  }
+  /**
    * Get the inverse of Jacobian matrix of an element quadrature point
    * @param info The element information object
    * @param qp The local quadrature point index
@@ -307,26 +331,41 @@ public:
    */
   KOKKOS_FUNCTION Real33 getJacobian(ElementInfo info, unsigned int qp) const
   {
+    if (hasSharedAffinePhysicalMap(info.subdomain))
+      return _affine_inv_jacobian[info.subdomain];
+
     return _jacobian[info.subdomain][getQpOffset(info) + qp];
   }
   /**
    * Get the transformed Jacobian weight of an element quadrature point
    * @param info The element information object
    * @param qp The local quadrature point index
-   * @returns The inverse of Jacobian matrix
+   * @returns The transformed Jacobian weight
    */
   KOKKOS_FUNCTION Real getJxW(ElementInfo info, unsigned int qp) const
   {
+    if (hasSharedAffinePhysicalMap(info.subdomain))
+      return _affine_jxw[info.subdomain][qp];
+
     return _jxw[info.subdomain][getQpOffset(info) + qp];
+  }
+  /// Reference point of the volume rule cached for this element.
+  KOKKOS_FUNCTION const Real3 & getReferenceQPoint(ElementInfo info, unsigned int qp) const
+  {
+    return _q_points(info.subdomain, info.type)[qp];
   }
   /**
    * Get the coordinate of an element quadrature point
    * @param info The element information object
    * @param qp The local quadrature point index
-   * @returns The inverse of Jacobian matrix
+   * @returns The physical quadrature point coordinate
    */
   KOKKOS_FUNCTION Real3 getQPoint(ElementInfo info, unsigned int qp) const
   {
+    if (hasSharedAffinePhysicalMap(info.subdomain))
+      return kokkosMesh().getNodePoint(kokkosMesh().getContiguousNodeID(info.id, 0)) +
+             _affine_qp_offset[info.subdomain][qp];
+
     return _xyz[info.subdomain][getQpOffset(info) + qp];
   }
 
@@ -386,6 +425,10 @@ private:
    * Initialize quadrature data
    */
   void initQuadrature();
+  /**
+   * Certify subdomains whose elements share one affine volume physical map
+   */
+  void certifyAffineSubdomains();
   /**
    * Initialize shape data
    */
@@ -510,6 +553,15 @@ private:
   Array<Array<Real>> _jxw;
   Array<Array<Real3>> _xyz;
   ///@}
+  /**
+   * Shared volume physical map data of certified uniform Cartesian QUAD4 or HEX8 subdomains
+   */
+  ///@{
+  Array<bool> _subdomain_affine;
+  Array<Real33> _affine_inv_jacobian;
+  Array<Array<Real>> _affine_jxw;
+  Array<Array<Real3>> _affine_qp_offset;
+  ///@}
 
   /**
    * Boundaries to cache face material properties
@@ -548,6 +600,21 @@ Assembly::computePhysicalMap(const ElementInfo info,
   auto sid = info.subdomain;
   auto eid = info.id;
   auto elem_type = info.type;
+
+  if (hasSharedAffinePhysicalMap(sid))
+  {
+    if (jacobian)
+      *jacobian = getAffineJacobian(sid);
+
+    if (JxW)
+      *JxW = getAffineJxW(sid, qp);
+
+    if (q_points)
+      *q_points = getQPoint(info, qp);
+
+    return;
+  }
+
   auto num_nodes = kokkosMesh().getNumNodes(elem_type);
 
   auto & phi = _map_phi(sid, elem_type);
@@ -563,7 +630,8 @@ Assembly::computePhysicalMap(const ElementInfo info,
     if (jacobian || JxW)
       J += grad_phi(node, qp).cartesian_product(points);
 
-    xyz += phi(node, qp) * points;
+    if (JxW || q_points)
+      xyz += phi(node, qp) * points;
   }
 
   if (jacobian)

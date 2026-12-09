@@ -1,5 +1,5 @@
 # Plane-strain total-Lagrangian shifted cohesive zone using element_linear stress recovery with
-# directional_correction = true and NO interface NEML2 block or interface bulk stress.
+# directional_correction = true and native bulk St. Venant-Kirchhoff stress.
 # Exercises the general least-squares affine recovery fallback on distorted QUAD4 elements.
 
 theta = 60
@@ -128,18 +128,6 @@ theta_rad = '${fparse theta * pi / 180}'
   []
 []
 
-[NEML2]
-  eager = true
-  input = sczm_tl_fbar_neml2.i
-  device = cpu
-  [bulk]
-    model = bulk_model
-    executor_name = neml2_bulk
-    input_kernels = deformation_gradient
-    auto_output = false
-  []
-[]
-
 [UserObjects]
   [distance]
     type = BoundaryShortestDistanceToSurface
@@ -148,21 +136,6 @@ theta_rad = '${fparse theta * pi / 180}'
     execute_on = INITIAL
     execution_order_group = -1
   []
-  [assembly]
-    type = TorchAssembly
-  []
-  [fe]
-    type = TorchFEInterpolation
-    assembly = assembly
-  []
-  [deformation_gradient]
-    type = TorchDeformationGradient
-    assembly = assembly
-    fe = fe
-    to_neml2 = deformation_gradient
-    displacements = 'ux uy'
-    stabilize_strain = true
-  []
 []
 
 [Materials]
@@ -170,24 +143,21 @@ theta_rad = '${fparse theta * pi / 180}'
     type = KokkosComputeFbarAverage
     displacements = 'ux uy'
   []
-  [bulk_pk2]
-    type = NEML2ToKokkosFullRankTwoMaterialProperty
-    neml2_executor = neml2_bulk
-    from_neml2 = neml2_stress
-    to_moose = bulk_pk2
+  [def_grad]
+    type = KokkosComputeDeformationGradient
+    displacements = 'ux uy'
+    stabilize_strain = true
   []
-  [bulk_pk2_jacobian]
-    type = NEML2ToKokkosFullRankFourMaterialProperty
-    neml2_executor = neml2_bulk
-    from_neml2 = neml2_stress
-    neml2_input_derivative = deformation_gradient
-    to_moose = bulk_pk2_jacobian
+  [bulk_pk2]
+    type = KokkosComputeStVenantKirchhoffStress
+    youngs_modulus = 100
+    poissons_ratio = 0.3
   []
   [bulk_pk1]
     type = KokkosComputeLagrangianStressCustomPK2
     displacements = 'ux uy'
-    custom_pk2_stress = bulk_pk2
-    custom_pk2_jacobian = bulk_pk2_jacobian
+    custom_pk2_stress = pk2_stress
+    custom_pk2_jacobian = dpk2_dF
     stabilize_strain = true
   []
   [local_traction]

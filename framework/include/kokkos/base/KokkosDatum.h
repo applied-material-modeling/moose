@@ -478,6 +478,13 @@ private:
   KOKKOS_FUNCTION void reinitTransform(const unsigned int qp);
 
   /**
+   * Whether the element volume reads the affine physical map shared by its subdomain. Deciding
+   * once here keeps the per-call cost of J(), JxW() and q_point() to one flag test on elements
+   * that do not share the map.
+   */
+  const bool _shared_physical_map = false;
+
+  /**
    * Cached quadrature point index for checking whether the physical transformation data should be
    * recomputed
    */
@@ -511,7 +518,8 @@ KOKKOS_FUNCTION inline Datum::Datum(const ContiguousElementID elem,
     _n_qps(!isSide() ? assembly.getNumQps(_elem) : assembly.getNumFaceQps(_elem, side)),
     _qp_offset(!isSide() ? assembly.getQpOffset(_elem) : assembly.getQpFaceOffset(_elem, side)),
     _elem_property_idx(!isSide() ? assembly.getElemPropertyIndex(_elem)
-                                 : assembly.getElemFacePropertyIndex(_elem, _side))
+                                 : assembly.getElemFacePropertyIndex(_elem, _side)),
+    _shared_physical_map(!isSide() && assembly.hasSharedAffinePhysicalMap(_elem.subdomain))
 {
 }
 
@@ -528,7 +536,9 @@ KOKKOS_FUNCTION inline Datum::Datum(const ContiguousElementID elem,
     _qp_offset(!isSide() ? assembly.getQpOffset(_elem) : assembly.getQpFaceOffset(_elem, side)),
     _elem_property_idx(!isSide() ? assembly.getElemPropertyIndex(_elem)
                                  : assembly.getElemFacePropertyIndex(_elem, _side)),
-    _compute_physical_map(compute_physical_map)
+    _compute_physical_map(compute_physical_map),
+    _shared_physical_map(!isSide() && !compute_physical_map &&
+                         assembly.hasSharedAffinePhysicalMap(_elem.subdomain))
 {
 }
 
@@ -567,6 +577,9 @@ Datum::isNodalDefined(const Variable & var) const
 KOKKOS_FUNCTION inline const Real33 &
 Datum::J(const unsigned int qp)
 {
+  if (_shared_physical_map)
+    return _assembly.getAffineJacobian(_elem.subdomain);
+
   if (!isNodal())
     reinitTransform(qp);
   else
@@ -578,6 +591,9 @@ Datum::J(const unsigned int qp)
 KOKKOS_FUNCTION inline Real
 Datum::JxW(const unsigned int qp)
 {
+  if (_shared_physical_map)
+    return _assembly.getAffineJxW(_elem.subdomain, qp);
+
   if (!isNodal())
     reinitTransform(qp);
   else
@@ -589,6 +605,9 @@ Datum::JxW(const unsigned int qp)
 KOKKOS_FUNCTION inline Real3
 Datum::q_point(const unsigned int qp)
 {
+  if (_shared_physical_map)
+    return _assembly.getQPoint(_elem, qp);
+
   if (!isNodal())
     reinitTransform(qp);
   else
